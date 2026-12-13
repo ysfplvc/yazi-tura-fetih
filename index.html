@@ -401,7 +401,7 @@
 
             <!-- Versiyon Rozeti (Yalnızca Giriş Ekranı Sağ Üst Köşe) -->
             <div class="absolute top-3 right-3 sm:top-4 sm:right-5 px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-400/60 text-amber-300 text-[10px] sm:text-xs font-extrabold tracking-wide shadow-sm">
-                v14.9.0 • Harita Görselleri & Tohumlu Harita
+                v14.10.0 • Akıllı Botlar & İhanet İtibarı
             </div>
 
             <!-- Başlık -->
@@ -5304,7 +5304,7 @@
             let base = 0.62 + Math.min(0.22, s / 400);
             const offerBoost = goldOffer > 0 ? Math.min(0.3, goldOffer / Math.max(25, targetPow * 0.65)) : 0;
             const demandPenalty = goldDemand > 0 ? Math.min(0.7, 0.25 + goldDemand / Math.max(10, target.gold) * 0.45) : 0;
-            return Math.max(0.05, Math.min(0.95, base + offerBoost - demandPenalty));
+            return Math.max(0.05, Math.min(0.95, base + offerBoost - demandPenalty)) * (1 - getBetrayalPenalty(actorId, type));
         }
         if (type === 'PEACE') {
             const targetWarScore = getWarScoreForActor(targetId, actorId); // + hedef kazanıyor, - hedef kaybediyor
@@ -5327,7 +5327,7 @@
                     demandPenalty = Math.max(0.05, affordRatio * 0.58 - defeatRelief);
                 }
             }
-            let chance = base + offerBoost - demandPenalty;
+            let chance = base + offerBoost - demandPenalty - getBalancedPeacePenalty(actorId, targetId, targetWarScore, targetPowInfo.netIncome);
             // v14.6.0: Savaşı açan taraf hedefine ulaşmadan ve savaşı kaybetmeden barışa yanaşmaz.
             const goalWar = findCoalitionWarBetween(actorId, targetId);
             if (goalWar && goalWar.war && goalWar.war.initiatorId === targetId) {
@@ -5338,7 +5338,7 @@
                     else chance += 0.10;
                 }
             }
-            return Math.max(0.02, Math.min(0.98, chance));
+            return Math.max(0.02, Math.min(0.98, chance) * (1 - getBetrayalPenalty(actorId, type)));
         }
 
         if (type === 'PACT' || type === 'ALLIANCE') {
@@ -5357,7 +5357,8 @@
                 const strengthDiscount = powerRatio >= 1.35 ? 0.18 : 0;
                 demandPenalty = Math.max(0.08, affordRatio * 0.75 + (goldDemand / goldScale) * 0.22 - strengthDiscount);
             }
-            return Math.max(0.02, Math.min(0.96, base + offerBoost - demandPenalty));
+            const warRisk = type === 'ALLIANCE' ? getAllianceWarRiskPenalty(actorId, targetId) : 0;
+            return Math.max(0.02, Math.min(0.96, base + offerBoost - demandPenalty - getBetrayalPenalty(actorId, type) - warRisk));
         }
 
         if (type === 'LOAN_REQUEST') {
@@ -5443,6 +5444,8 @@
         actor.gold = roundGold(actor.gold - cost);
         actor.stats.totalGoldSpent = roundGold((actor.stats.totalGoldSpent || 0) + cost);
         ensureTestGold();
+        // D-1: rel, setRelation'dan önceki kayıttır; yeni bozulan antlaşmanın izini de taşır.
+        if (isBetrayal || (rel.brokenBy === actorId && (gameState.round || 1) - rel.brokenRound < BETRAYAL_BREAK_WINDOW)) noteBetrayal(actorId);
         setRelation(actorId, targetId, 'WAR', 0);
         const mainWar = ensureWarRecord(actorId, targetId);
         if (mainWar && !mainWar.goal && mainWar.initiatorId === actorId) mainWar.goal = buildWarGoal(actorId, targetId);
@@ -5992,6 +5995,7 @@
         actor.gold = roundGold(actor.gold - cost);
         const treatyLabel = isAlliance ? 'İttifakı' : 'Saldırmazlık Antlaşmasını';
         setRelation(actorId, targetId, 'NEUTRAL', 0);
+        Object.assign(getRelation(actorId, targetId), { brokenBy: actorId, brokenRound: gameState.round || 1 });
         applyBlackFlagForHostility(actorId, targetId);
         applyBlackFlagForHostility(targetId, actorId);
         sfx.playWarHorn();
@@ -7796,6 +7800,8 @@
             aiOfferSentThisRound: false,
             pendingDiplomacyOffers: [],
             activeWars: {},
+            betrayalRounds: {},
+            lastPeaceRound: {},
             warHistory: [],
             loans: [],
             nextLoanId: 1,
@@ -9787,6 +9793,62 @@
         };
     }
 
+    // D-1: Basit itibar. Antlaşmalı ülkeye saldıranın teklifleri, botlarda bir süre daha düşük kabul görür.
+    // BETRAYAL_MEMORY_ROUNDS = 0 (ya da iki ceza da 0) eski davranıştır.
+    const BETRAYAL_MEMORY_ROUNDS = 10;      // İhanet kaç tur hatırlanır
+    const BETRAYAL_TREATY_PENALTY = 0.25;   // Pakt/ittifak kabul ihtimalinden düşülen puan (0.25 = 25 puan)
+    const BETRAYAL_PEACE_PENALTY = 0.20;    // Barış ihtimali bu oranda kısılır (çarpan; barışı tümden kapatmaz)
+    const BETRAYAL_BREAK_WINDOW = 3;        // Antlaşmayı bozup bu kadar tur içinde saldırmak da ihanet sayılır
+
+    // true: yalnız insan oyuncunun ihaneti kaydedilir. Botların birbirine ihanetinde ceza açıkken iflas %9 artmıştı.
+    const AI_BETRAYAL_PENALTY_HUMAN_ONLY = true;
+
+    function noteBetrayal(actorId) {
+        const actor = gameState.players[actorId];
+        if (BETRAYAL_MEMORY_ROUNDS <= 0 || (AI_BETRAYAL_PENALTY_HUMAN_ONLY && actor && actor.isAI)) return;
+        if (!gameState.betrayalRounds) gameState.betrayalRounds = {};
+        gameState.betrayalRounds[actorId] = gameState.round || 1;
+        if (actor && !actor.isAI) {
+            addLog(`📉 İtibarın zedelendi: ${BETRAYAL_MEMORY_ROUNDS} tur boyunca botlar pakt, ittifak ve barış tekliflerine daha zor evet diyecek.`, 'text-amber-300');
+        }
+    }
+
+    function getBetrayalPenalty(actorId, type) {
+        const last = gameState.betrayalRounds ? gameState.betrayalRounds[actorId] : 0;
+        if (!last || (gameState.round || 1) - last >= BETRAYAL_MEMORY_ROUNDS) return 0;
+        return type === 'PEACE' ? BETRAYAL_PEACE_PENALTY : BETRAYAL_TREATY_PENALTY;
+    }
+
+    // D-2: İttifak teklifini tartarken savaşa sürüklenme riski. Teklif eden, hedefin savaşta olmadığı
+    // güçlü bir düşmanla savaşıyorsa kabul ihtimali düşer. 0 = eski davranış.
+    const AI_ALLY_WAR_RISK_PENALTY = 0.25;        // İttifak kabul ihtimalinden düşülen puan
+    const AI_ALLY_WAR_RISK_POWER_RATIO = 1.0;     // Düşman, hedefin gücünün bu katından güçlüyse riskli sayılır
+
+    function getAllianceWarRiskPenalty(actorId, targetId) {
+        if (AI_ALLY_WAR_RISK_PENALTY <= 0) return 0;
+        const limit = calculateKingdomPower(targetId) * AI_ALLY_WAR_RISK_POWER_RATIO;
+        const risky = getAlivePlayers().some(e => e.id !== actorId && e.id !== targetId &&
+            getRelation(actorId, e.id).status === 'WAR' && getRelation(targetId, e.id).status !== 'WAR' &&
+            calculateKingdomPower(e.id) > limit);
+        return risky ? AI_ALLY_WAR_RISK_PENALTY : 0;
+    }
+
+    // D-3: Dengedeki savaşta bot barışa daha zor evet der. Kilitlenme ve iflas olmasın diye
+    // uzayan savaşta ve geliri eksideki botta uygulanmaz. 0 = eski davranış.
+    const AI_BALANCED_PEACE_PENALTY = 0.15;       // Barış kabul ihtimalinden düşülen puan
+    const AI_BALANCED_PEACE_SCORE = 10;           // Savaş skoru bu değerden küçükse (artı/eksi) savaş dengede sayılır
+    const AI_BALANCED_PEACE_MAX_TURNS = 12;       // Savaş bu kadar tur sürdüyse ceza kalkar
+
+    function getBalancedPeacePenalty(actorId, targetId, targetWarScore, targetNetIncome) {
+        if (AI_BALANCED_PEACE_PENALTY <= 0 || targetNetIncome < 0 || Math.abs(targetWarScore) >= AI_BALANCED_PEACE_SCORE) return 0;
+        const found = findCoalitionWarBetween(actorId, targetId);
+        const war = found && found.war;
+        // Hedefli savaşı açan tarafın barış isteğini savaş hedefi kuralı zaten yönetiyor
+        if (!war || (war.goal && war.initiatorId === targetId)) return 0;
+        if ((gameState.round || 1) - (war.startedRound || 1) >= AI_BALANCED_PEACE_MAX_TURNS) return 0;
+        return AI_BALANCED_PEACE_PENALTY;
+    }
+
     async function runAIDiplomacy(ai) {
         if (!gameState.diplomacyModeActive || ai.isBankrupt) return { changed: false };
         const aliveOthers = getAlivePlayers().filter(o => o.id !== ai.id);
@@ -10179,7 +10241,7 @@
             const cargoBonus = (toReg.troopLevel || 0) * 16;
             const adjacentEnemyPort = toReg.neighbors.some(nid => {
                 const nb = gameState.regions[nid];
-                return nb && !nb.isSea && nb.owner !== aiPlayer.id && nb.type === 'port' && canHostileAction(aiPlayer.id, nb.owner);
+                return nb && !nb.isSea && nb.owner !== aiPlayer.id && hasPortCapability(nb) && canHostileAction(aiPlayer.id, nb.owner);
             });
             const blockadeScore = adjacentEnemyPort ? prof.navalBlockadeBonus : 0;
             return 34 + cargoBonus + blockadeScore + preview.netBonus * 26 + (chosenTroops - toReg.shipLevel) * 10 + Math.random() * 4;
@@ -10192,7 +10254,7 @@
         if (preview.isCastleStorm) score += 45;
         if (toReg.isCapital) score += 72;
 
-        if (fromReg.isSea && !toReg.isSea && toReg.type === 'port') {
+        if (fromReg.isSea && hasPortCapability(toReg)) {
             score += 46 * prof.strategicLookahead;
         }
 
@@ -10232,10 +10294,24 @@
         return score + Math.random() * 4;
     }
 
+    // Net oran bu değere eşit ya da daha kötüyse ve topçu alınmayacaksa saldırı aday sayılmaz.
+    // Topçu alınacaksa ham oran kötü olsa da aday kalır (topçulu orana göre eleme denendi, ada sonuçlarını bozdu).
+    const AI_BAD_ODDS_NET = -2;
+
+    // Botun bu saldırıda topçu kullanıp kullanmayacağı. Aday eleme ve satın alma aynı koşulu paylaşır.
+    // `preview` topçusuz önizlemedir.
+    function willAIUseArtillery(aiPlayer, preview) {
+        if (!activeRules.cardsEnabled) return false;
+        if (gameState.activeBuffs.artillery) return true;
+        const artCost = getCardCost('artillery');
+        if (!canAffordSpend(aiPlayer, artCost)) return false;
+        if (preview.lockedTails >= 3) return true;
+        return preview.netBonus <= -1 &&
+            getAvailableSpendingPower(aiPlayer) >= artCost + getAIDifficultyProfile().artilleryMinMargin;
+    }
+
     function getBestAIMove(aiPlayer) {
         const possible = [];
-        const canUseArt = activeRules.cardsEnabled &&
-            (gameState.activeBuffs.artillery || canAffordSpend(aiPlayer, getCardCost('artillery')));
 
         // Hem kendi bölgelerindeki hem de müttefik topraklarındaki (misafir) aktif birliklerden saldırı tara
         const activeUnits = gameState.regions.filter(r => {
@@ -10292,8 +10368,7 @@
 
                 for (let sendTroops of troopOptions) {
                     const preview = computeCombatPreview(fromReg, toReg, sendTroops, false);
-                    if (preview.lockedTails >= 3 && !canUseArt) continue;
-                    if (preview.netBonus <= -2 && !canUseArt) continue;
+                    if (!willAIUseArtillery(aiPlayer, preview) && (preview.lockedTails >= 3 || preview.netBonus <= AI_BAD_ODDS_NET)) continue;
                     possible.push({
                         fromReg,
                         toReg,
@@ -10336,9 +10411,10 @@
     async function runAICrisisAvoidance(aiPlayer) {
         const negLimit = getNegativeReserveLimit(aiPlayer.id);
         const net = calculatePlayerNetIncome(aiPlayer.id);
-        const upcomingDue = getPlayerActiveLoans(aiPlayer.id)
+        const getUpcomingDue = () => getPlayerActiveLoans(aiPlayer.id)
             .filter(l => l.overdue || l.dueRound <= (gameState.round || 1) + 2)
             .reduce((s, l) => s + l.principal + l.totalInterest, 0);
+        let upcomingDue = getUpcomingDue();
 
         // Erken ödeme: bol nakit varsa faizden tasarruf etmek için kredi kapat
         if (!isPlayerSpendingLocked(aiPlayer) && aiPlayer.gold >= 60) {
@@ -10364,9 +10440,11 @@
                 .sort((a, b) => b.troopLevel - a.troopLevel);
             for (const r of rearRegs) {
                 if (calculatePlayerNetIncome(aiPlayer.id) >= 0.5 && (aiPlayer.bankruptcyStage || 0) === 0) break;
-                r.troopLevel = Math.max(0, r.troopLevel - 1);
+                if (disbandUnitLevels(aiPlayer, r, 'troop', 1) < 1) continue;
                 addLog(`🏳️ ${aiPlayer.name}, bütçe açığını azaltmak için cephe gerisinde asker terhis etti.`, 'text-slate-300');
             }
+            // Terhis iadesi vadesi geçmiş borcu kendiliğinden kapatmış olabilir
+            upcomingDue = getUpcomingDue();
         }
 
         // 2. Müttefikten %20 faizle borç iste (veya acilse bankadan kredi çek)
@@ -10393,6 +10471,10 @@
 
         return true;
     }
+
+    // E-1 / E-2: savaşta harcama sırası ve isyan kartı yedeği. false = eski davranış.
+    const AI_WAR_TROOPS_FIRST = true;       // Savaşta asker, altyapı/kale yatırımından önce alınır
+    const AI_REBELLION_KEEP_RESERVE = true; // İsyan kartı yalnız yedek para (borç, tazminat tamponu) elde kalıyorsa oynanır
 
     async function runAIEconomyAndRecruitment(aiPlayer) {
         if (aiPlayer.isBankrupt) return;
@@ -10436,7 +10518,8 @@
         if (activeRules.cardsEnabled) {
             if (prof.useRebellion) {
                 const rebCost = getCardCost('rebellion');
-                while (aiPlayer.gold >= rebCost + 12) {
+                const rebKeep = AI_REBELLION_KEEP_RESERVE ? reserveFloor : 12;
+                while (aiPlayer.gold >= rebCost + rebKeep) {
                     const isoList = gameState.regions
                         .filter(r => !r.isSea && r.owner !== aiPlayer.id && r.isIsolated && canHostileAction(aiPlayer.id, r.owner))
                         .sort((a, b) => (b.baseIncome + b.castleLevel * 2) - (a.baseIncome + a.castleLevel * 2));
@@ -10487,44 +10570,52 @@
             }
         }
 
-        // 1.5. Barış & Gelişme Önceliği: Önce Ekonomik Altyapı ve Stratejik Kale yatırımı yap (tüm parayı askere gömme!)
-        if (capThreatNow === 0) {
-            if (activeRules.economyDepthEnabled && (!atWarNow || aiPlayer.gold >= 95)) {
-                const earlyInfra = myRegs
-                    .filter(r => canUpgradeRegionInfra(aiPlayer, r) && !r.isIsolated)
-                    .sort((a, b) => {
-                        const sA = (a.type === 'mine' ? 40 : 0) + (hasPortCapability(a) ? 26 : 0) + (a.type === 'city' || a.isCapital ? 18 : 0);
-                        const sB = (b.type === 'mine' ? 40 : 0) + (hasPortCapability(b) ? 26 : 0) + (b.type === 'city' || b.isCapital ? 18 : 0);
-                        return sB - sA;
-                    });
-                if (earlyInfra.length > 0 && spendableGold() >= getInfraUpgradeCost(earlyInfra[0]) + (atWarNow ? 20 : 0)) {
-                    if (upgradeRegionInfra(aiPlayer, earlyInfra[0])) {
-                        updateGameUI(); drawMap();
-                        await sleep(isAIEventsMuted() ? 15 : 80);
-                    }
-                }
-            }
+        // E-1: Savaşta asker (bölüm 3) erken yatırımın (1.5) önüne geçer. Kara cephesi varsa gemiden de önce alınır;
+        // yoksa liman ve gemi önce kalır (asker onlarsız cepheye ulaşamaz).
+        const troopsFirst = AI_WAR_TROOPS_FIRST && atWarNow;
+        const troopsBeforeShips = troopsFirst && hasLandEnemyBorder;
+        if (!troopsFirst) await investEarly();
 
-            const ownedCastlesCount = myRegs.filter(r => (r.castleLevel || 0) > 0).length;
-            const desiredCastles = Math.max(2, Math.min(6, Math.floor(myRegs.length / 5)));
-            if (ownedCastlesCount < desiredCastles || aiPlayer.gold >= 130) {
-                const earlyCastleCands = myRegs
-                    .filter(r => canBuildOrUpgradeCastle(aiPlayer, r) && !r.isIsolated)
-                    .sort((a, b) => {
-                        const dA = getDistanceToEnemyFront(a, aiPlayer.id);
-                        const dB = getDistanceToEnemyFront(b, aiPlayer.id);
-                        const vA = (a.isCapital ? 45 : 0) + (a.type === 'mine' ? 35 : 0) + (dA === 1 ? 28 : 0) + (hasPortCapability(a) ? 16 : 0) - a.castleLevel * 8;
-                        const vB = (b.isCapital ? 45 : 0) + (b.type === 'mine' ? 35 : 0) + (dB === 1 ? 28 : 0) + (hasPortCapability(b) ? 16 : 0) - b.castleLevel * 8;
-                        return vB - vA;
-                    });
-                if (earlyCastleCands.length > 0) {
-                    const cTop = earlyCastleCands[0];
-                    const cCost = getRegionCastleActionCost(aiPlayer, cTop);
-                    const cDeltaUp = CASTLE_UPKEEP[cTop.castleLevel + 1] - CASTLE_UPKEEP[cTop.castleLevel];
-                    if (spendableGold() >= cCost && canSustainWarUpkeep(cDeltaUp)) {
-                        if (buildOrUpgradeCastleOnRegion(aiPlayer, cTop)) {
+        // 1.5. Barış & Gelişme Önceliği: Önce Ekonomik Altyapı ve Stratejik Kale yatırımı yap (tüm parayı askere gömme!)
+        async function investEarly() {
+            if (capThreatNow === 0) {
+                if (activeRules.economyDepthEnabled && (!atWarNow || aiPlayer.gold >= 95)) {
+                    const earlyInfra = myRegs
+                        .filter(r => canUpgradeRegionInfra(aiPlayer, r) && !r.isIsolated)
+                        .sort((a, b) => {
+                            const sA = (a.type === 'mine' ? 40 : 0) + (hasPortCapability(a) ? 26 : 0) + (a.type === 'city' || a.isCapital ? 18 : 0);
+                            const sB = (b.type === 'mine' ? 40 : 0) + (hasPortCapability(b) ? 26 : 0) + (b.type === 'city' || b.isCapital ? 18 : 0);
+                            return sB - sA;
+                        });
+                    if (earlyInfra.length > 0 && spendableGold() >= getInfraUpgradeCost(earlyInfra[0]) + (atWarNow ? 20 : 0)) {
+                        if (upgradeRegionInfra(aiPlayer, earlyInfra[0])) {
                             updateGameUI(); drawMap();
                             await sleep(isAIEventsMuted() ? 15 : 80);
+                        }
+                    }
+                }
+
+                const ownedCastlesCount = myRegs.filter(r => (r.castleLevel || 0) > 0).length;
+                const desiredCastles = Math.max(2, Math.min(6, Math.floor(myRegs.length / 5)));
+                if (ownedCastlesCount < desiredCastles || aiPlayer.gold >= 130) {
+                    const earlyCastleCands = myRegs
+                        .filter(r => canBuildOrUpgradeCastle(aiPlayer, r) && !r.isIsolated)
+                        .sort((a, b) => {
+                            const dA = getDistanceToEnemyFront(a, aiPlayer.id);
+                            const dB = getDistanceToEnemyFront(b, aiPlayer.id);
+                            const vA = (a.isCapital ? 45 : 0) + (a.type === 'mine' ? 35 : 0) + (dA === 1 ? 28 : 0) + (hasPortCapability(a) ? 16 : 0) - a.castleLevel * 8;
+                            const vB = (b.isCapital ? 45 : 0) + (b.type === 'mine' ? 35 : 0) + (dB === 1 ? 28 : 0) + (hasPortCapability(b) ? 16 : 0) - b.castleLevel * 8;
+                            return vB - vA;
+                        });
+                    if (earlyCastleCands.length > 0) {
+                        const cTop = earlyCastleCands[0];
+                        const cCost = getRegionCastleActionCost(aiPlayer, cTop);
+                        const cDeltaUp = CASTLE_UPKEEP[cTop.castleLevel + 1] - CASTLE_UPKEEP[cTop.castleLevel];
+                        if (spendableGold() >= cCost && canSustainWarUpkeep(cDeltaUp)) {
+                            if (buildOrUpgradeCastleOnRegion(aiPlayer, cTop)) {
+                                updateGameUI(); drawMap();
+                                await sleep(isAIEventsMuted() ? 15 : 80);
+                            }
                         }
                     }
                 }
@@ -10562,6 +10653,8 @@
             }
         }
 
+        if (troopsBeforeShips) await recruitTroops();
+
         // 2. Deniz haritasında çoklu gemi filosu (Sv.2-3) üretimi: büyük imparatorluklarda 12 gemiye kadar ölçeklenir
         const currentTotalShips = calculatePlayerMilitaryTotals(aiPlayer.id).totalShips;
         const maxDesiredShips = Math.max(4, Math.min(12, Math.ceil(myRegs.length / 3)));
@@ -10587,44 +10680,51 @@
             }
         }
 
+        if (!troopsBeforeShips) await recruitTroops();
+        if (troopsFirst) await investEarly();
+
         // 3. Bakım Sürdürülebilirliği ve Başkent Savunması Odaklı Asker Basımı
-        const capThreat = getCapitalThreatLevel(aiPlayer.id);
-        for (let i = 0; i < maxTroopOps; i++) {
-            const net = calculatePlayerNetIncome(aiPlayer.id);
-            const candidates = getPlayerRegions(aiPlayer.id).filter(r => {
-                if (!canRecruitTroopOnRegion(aiPlayer, r)) return false;
-                const dFront = getDistanceToEnemyFront(r, aiPlayer.id);
-                const isKeyHub = r.isCapital || hasPortCapability(r) || dFront <= 2;
-                // Cepheden uzak güvenli iç bölgelere boşuna Sv.2-3 asker yığma
-                if (!isKeyHub && r.troopLevel >= (atWarNow ? 1 : 0)) return false;
-                if (!atWarNow && !r.isCapital && !hasPortCapability(r) && r.troopLevel >= 1) return false;
-                return true;
-            });
-            if (candidates.length === 0) break;
+        async function recruitTroops() {
+            const capThreat = getCapitalThreatLevel(aiPlayer.id);
+            for (let i = 0; i < maxTroopOps; i++) {
+                const net = calculatePlayerNetIncome(aiPlayer.id);
+                const candidates = getPlayerRegions(aiPlayer.id).filter(r => {
+                    if (!canRecruitTroopOnRegion(aiPlayer, r)) return false;
+                    const dFront = getDistanceToEnemyFront(r, aiPlayer.id);
+                    const isKeyHub = r.isCapital || hasPortCapability(r) || dFront <= 2;
+                    // Cepheden uzak güvenli iç bölgelere boşuna Sv.2-3 asker yığma
+                    if (!isKeyHub && r.troopLevel >= (atWarNow ? 1 : 0)) return false;
+                    if (!atWarNow && !r.isCapital && !hasPortCapability(r) && r.troopLevel >= 1) return false;
+                    return true;
+                });
+                if (candidates.length === 0) break;
 
-            // Sürdürülebilirlik kontrolü: net gelir kritik eşiğin altına düşecekse yeni asker basma (başkent acil tehdit altında değilse)
-            if (!isRich && gameState.round > 1 && net < prof.minNetReserve && capThreat === 0 && getPlayerRegions(aiPlayer.id).some(r => r.troopLevel >= 1)) break;
+                // Sürdürülebilirlik kontrolü: net gelir kritik eşiğin altına düşecekse yeni asker basma (başkent acil tehdit altında değilse)
+                if (!isRich && gameState.round > 1 && net < prof.minNetReserve && capThreat === 0 && getPlayerRegions(aiPlayer.id).some(r => r.troopLevel >= 1)) break;
 
-            const scored = candidates.map(r => {
-                const nextUpkeepDelta = TROOP_UPKEEP[r.troopLevel + 1] - TROOP_UPKEEP[r.troopLevel];
-                let prio = -nextUpkeepDelta * 12;
-                const dist = getDistanceToEnemyFront(r, aiPlayer.id);
-                if (dist === 1) prio += 48;
-                if (r.troopLevel === 0 && dist === 1) prio += 36;
-                if (r.type === 'port' && r.shipLevel > 0 && r.troopLevel < r.shipLevel) prio += 56;
-                else if (r.type === 'port' && hasSeaZones() && !hasLandEnemyBorder) prio += 38;
-                if (r.isCapital) prio += 26 + capThreat * 14;
-                if (r.type === 'mine') prio += 20;
-                return { r, prio: prio - r.troopLevel * 6 + Math.random() * 4 };
-            }).sort((a, b) => b.prio - a.prio);
+                const scored = candidates.map(r => {
+                    const nextUpkeepDelta = TROOP_UPKEEP[r.troopLevel + 1] - TROOP_UPKEEP[r.troopLevel];
+                    let prio = -nextUpkeepDelta * 12;
+                    const dist = getDistanceToEnemyFront(r, aiPlayer.id);
+                    if (dist === 1) prio += 48;
+                    if (r.troopLevel === 0 && dist === 1) prio += 36;
+                    // Bilerek type === 'port': limanlı başkente genişletmek 64 tohumda ada/kıyı sonuçlarını kötüleştirdi
+                    if (r.type === 'port' && r.shipLevel > 0 && r.troopLevel < r.shipLevel) prio += 56;
+                    // Bilerek type === 'port': limanlı başkente genişletmek 64 tohumda ada/kıyı sonuçlarını kötüleştirdi
+                    else if (r.type === 'port' && hasSeaZones() && !hasLandEnemyBorder) prio += 38;
+                    if (r.isCapital) prio += 26 + capThreat * 14;
+                    if (r.type === 'mine') prio += 20;
+                    return { r, prio: prio - r.troopLevel * 6 + Math.random() * 4 };
+                }).sort((a, b) => b.prio - a.prio);
 
-            const chosenReg = scored[0].r;
-            const deltaUpkeep = TROOP_UPKEEP[chosenReg.troopLevel + 1] - TROOP_UPKEEP[chosenReg.troopLevel];
-            if (!canSustainWarUpkeep(deltaUpkeep)) break;
-            if (spendableGold() < TROOP_COSTS[chosenReg.troopLevel]) break;
-            if (!recruitTroopOnRegion(aiPlayer, chosenReg)) break;
-            updateGameUI(); drawMap();
-            await sleep(100);
+                const chosenReg = scored[0].r;
+                const deltaUpkeep = TROOP_UPKEEP[chosenReg.troopLevel + 1] - TROOP_UPKEEP[chosenReg.troopLevel];
+                if (!canSustainWarUpkeep(deltaUpkeep)) break;
+                if (spendableGold() < TROOP_COSTS[chosenReg.troopLevel]) break;
+                if (!recruitTroopOnRegion(aiPlayer, chosenReg)) break;
+                updateGameUI(); drawMap();
+                await sleep(100);
+            }
         }
 
         // 4. Limanlarda donanma takviyesi (bakım bütçesini aşmadan)
@@ -10668,8 +10768,8 @@
             const infraCands = getPlayerRegions(aiPlayer.id)
                 .filter(r => canUpgradeRegionInfra(aiPlayer, r) && !r.isIsolated)
                 .sort((a, b) => {
-                    const scoreA = (a.type === 'mine' ? 30 : 0) + (a.type === 'port' ? 24 : 0) + (a.type === 'city' || a.isCapital ? 16 : 0);
-                    const scoreB = (b.type === 'mine' ? 30 : 0) + (b.type === 'port' ? 24 : 0) + (b.type === 'city' || b.isCapital ? 16 : 0);
+                    const scoreA = (a.type === 'mine' ? 30 : 0) + (hasPortCapability(a) ? 24 : 0) + (a.type === 'city' || a.isCapital ? 16 : 0);
+                    const scoreB = (b.type === 'mine' ? 30 : 0) + (hasPortCapability(b) ? 24 : 0) + (b.type === 'city' || b.isCapital ? 16 : 0);
                     return scoreB - scoreA;
                 });
             if (infraCands.length > 0) {
@@ -10857,8 +10957,6 @@
         }
         if (!ai.isAI) return;
 
-        const prof = getAIDifficultyProfile();
-
         if (ai.isBankrupt) {
             // İflas eden AI sadece müttefikten hibe isteyebilir; başka eylem yapamaz
             if (gameState.diplomacyModeActive && !gameState.hasCompletedFirstAction) {
@@ -10888,13 +10986,11 @@
             const chosen = getBestAIMove(ai);
             if (chosen) {
                 const { fromReg, toReg, preview, effAtt } = chosen;
-                if (activeRules.cardsEnabled) {
+                if (!gameState.activeBuffs.artillery && willAIUseArtillery(ai, preview)) {
                     const artCost = getCardCost('artillery');
-                    if ((preview.lockedTails >= 3 || (preview.netBonus <= -1 && getAvailableSpendingPower(ai) >= artCost + prof.artilleryMinMargin)) && !gameState.activeBuffs.artillery && canAffordSpend(ai, artCost)) {
-                        ai.gold = roundGold(ai.gold - artCost); ai.stats.totalGoldSpent = roundGold((ai.stats.totalGoldSpent || 0) + artCost); ai.stats.cardsUsed++;
-                        gameState.activeBuffs.artillery = true;
-                        addLog(`💣 ${ai.name}, Kuşatma Topçusu kullanıyor!`, 'text-orange-300');
-                    }
+                    ai.gold = roundGold(ai.gold - artCost); ai.stats.totalGoldSpent = roundGold((ai.stats.totalGoldSpent || 0) + artCost); ai.stats.cardsUsed++;
+                    gameState.activeBuffs.artillery = true;
+                    addLog(`💣 ${ai.name}, Kuşatma Topçusu kullanıyor!`, 'text-orange-300');
                 }
                 if (!isAIEventsMuted()) await sleep(220);
                 await executeAttack(fromReg, toReg, effAtt);
@@ -14475,7 +14571,7 @@
     // ==================== OTOMATİK KAYIT & YÜKLEME (localStorage) ====================
     const SAVE_STORAGE_KEY = 'ytf_autosave_v11_4_2';
     const LEGACY_SAVE_KEYS = ['ytf_autosave_v10_9'];
-    const CURRENT_SAVE_VERSION = 'v14.9.0';
+    const CURRENT_SAVE_VERSION = 'v14.10.0';
 
     // ==================== v14.7.0 ONLINE OYUN (WebRTC / PeerJS) • v14.8.0 çıkış, presence, duraklatma, kayıtla devam ====================
     // Yapı: Oda sahibi (H) botları oynatır. Sırası gelen oyuncunun cihazı her kayıt noktasında oyunun tam durumunu
@@ -15427,7 +15523,7 @@
         }
 
         const ver = String(rawObj.version || '');
-        const supportedVersions = ['v14.9.0', 'v14.8.0', 'v14.7.0','v14.6.0', 'v14.5.0', 'v14.4.0', 'v14.3.0', 'v14.2.0', 'v14.1.0', 'v14.0.0', 'v13.1.1', 'v13.1.0', 'v13.0.0', 'v12.3.0', 'v12.2.2', 'v12.2.1', 'v12.2.0', 'v11.4.2', '11.4.2', 'v11.2', 'v11.2.1', 'v11.3', 'v11.4', 'v11.4.1', '10.9', 'v10.9'];
+        const supportedVersions = ['v14.10.0', 'v14.9.0', 'v14.8.0', 'v14.7.0','v14.6.0', 'v14.5.0', 'v14.4.0', 'v14.3.0', 'v14.2.0', 'v14.1.0', 'v14.0.0', 'v13.1.1', 'v13.1.0', 'v13.0.0', 'v12.3.0', 'v12.2.2', 'v12.2.1', 'v12.2.0', 'v11.4.2', '11.4.2', 'v11.2', 'v11.2.1', 'v11.3', 'v11.4', 'v11.4.1', '10.9', 'v10.9'];
         if (ver && !supportedVersions.includes(ver)) {
             return { ok: false, reason: `Uyumsuz kayıt sürümü (${ver}). Desteklenen: v10.9 → v11.4.2.` };
         }
@@ -15492,6 +15588,8 @@
                     nextLoanId: typeof gs.nextLoanId === 'number' ? gs.nextLoanId : 1,
                     pendingLandSales: Array.isArray(gs.pendingLandSales) ? gs.pendingLandSales : [],
                     relations: gs.relations && typeof gs.relations === 'object' ? gs.relations : {},
+                    betrayalRounds: gs.betrayalRounds && typeof gs.betrayalRounds === 'object' ? gs.betrayalRounds : {},
+                    lastPeaceRound: gs.lastPeaceRound && typeof gs.lastPeaceRound === 'object' ? gs.lastPeaceRound : {},
                     history: Array.isArray(gs.history) ? gs.history : [],
                     pendingDiplomacyOffers: Array.isArray(gs.pendingDiplomacyOffers) ? gs.pendingDiplomacyOffers : [],
                     tradeViewActive: false,
